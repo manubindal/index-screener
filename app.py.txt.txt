@@ -1,0 +1,189 @@
+import gradio as gr
+from datetime import datetime
+import os
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+# ==============================================================================
+# 1. INDICES TICKER MAPPING (Yahoo Finance Formats)
+# ==============================================================================
+INDICES = {
+    "^NSEI": "NIFTY 50",
+    "^BSESN": "SENSEX",
+    "^NSEBANK": "BANKNIFTY",
+    "^CRSLDX": "NIFTY MIDCAP 100", 
+    "^NSEMDCP50": "NIFTY MIDCAP 50"
+}
+
+# ==============================================================================
+# 2. INDICATOR MATHEMATICS (WMA & HMA ON OHLC/4)
+# ==============================================================================
+def calculate_wma(series, period):
+    weights = np.arange(1, period + 1)
+    return series.rolling(period).apply(lambda x: np.dot(x, weights) / weights.sum(), raw=True)
+
+def calculate_hma(series, period):
+    half_period = int(period / 2)
+    sqrt_period = int(np.sqrt(period))
+    wma_full = calculate_wma(series, period)
+    wma_half = calculate_wma(series, half_period)
+    raw_hma = (2 * wma_half) - wma_full
+    return calculate_wma(raw_hma, sqrt_period)
+
+# ==============================================================================
+# 3. CORE SCREENING ENGINE
+# ==============================================================================
+def process_screener(date_input):
+    # Parse Date
+    if not date_input.strip():
+        target_date_str = datetime.today().strftime("%d-%m-%Y")
+    else:
+        try:
+            datetime.strptime(date_input.strip(), "%d-%m-%Y")
+            target_date_str = date_input.strip()
+        except ValueError:
+            return "<p style='color:red; font-size: 16px;'>❌ Invalid date format. Please use DD-MM-YYYY.</p>"
+
+    target_dt = pd.to_datetime(target_date_str, format="%d-%m-%Y")
+    
+    # Fetching ~300 days to account for weekends/holidays to get a 99-day HMA
+    start_dt = target_dt - pd.Timedelta(days=300)
+    end_dt = target_dt + pd.Timedelta(days=2) 
+
+    tickers_list = list(INDICES.keys())
+    
+    try:
+        data = yf.download(
+            tickers_list,
+            start=start_dt.strftime("%Y-%m-%d"),
+            end=end_dt.strftime("%Y-%m-%d"),
+            group_by="ticker",
+            progress=False,
+            threads=True
+        )
+    except Exception as e:
+        return f"<p style='color:red;'>❌ Download failed: {e}</p>"
+
+    results = []
+
+    for ticker, name in INDICES.items():
+        try:
+            if ticker in data.columns.levels[0]:
+                df = data[ticker].dropna(how="all").copy()
+            else:
+                continue
+                
+            if df.empty or len(df) < 105:
+                continue
+
+            # OHLC/4 calculation
+            ohlc4 = (df["Open"] + df["High"] + df["Low"] + df["Close"]) / 4
+            
+            # Calculate Daily HMA 9 and Daily HMA 99
+            df["HMA9"] = calculate_hma(ohlc4, 9)
+            df["HMA99"] = calculate_hma(ohlc4, 99)
+
+            valid = df.dropna(subset=["HMA9", "HMA99"])
+            if len(valid) < 2:
+                continue
+                
+            # Find the specific row for the target date
+            target_date_str_ymd = target_dt.strftime("%Y-%m-%d")
+            
+            if target_date_str_ymd in valid.index:
+                # Exact date match found
+                target_row_idx = valid.index.get_loc(target_date_str_ymd)
+            else:
+                # If date is not explicitly there, grab the most recent trading day prior to target
+                if target_dt >= valid.index[-1]:
+                    target_row_idx = len(valid) - 1 # Live Market / Today
+                else:
+                    target_row_idx = valid.index.get_indexer([target_dt], method='pad')[0]
+                    if target_row_idx == -1:
+                        continue
+
+            if target_row_idx < 1:
+                continue
+
+            # Get Today's Row and Yesterday's Row to check for crossover
+            curr_row = valid.iloc[target_row_idx]
+            prev_row = valid.iloc[target_row_idx - 1]
+            
+            curr_price = round(float(curr_row["Close"]), 2)
+            
+            hma9_curr = curr_row["HMA9"]
+            hma99_curr = curr_row["HMA99"]
+            hma9_prev = prev_row["HMA9"]
+            hma99_prev = prev_row["HMA99"]
+
+            # CE (Upside): HMA 9 crosses ABOVE HMA 99
+            cross_up_ce = (hma9_prev <= hma99_prev) and (hma9_curr > hma99_curr)
+            
+            # PE (Downside): HMA 9 crosses BELOW HMA 99
+            cross_dn_pe = (hma9_prev >= hma99_prev) and (hma9_curr < hma99_curr)
+
+            if cross_up_ce:
+                results.append({"Index": name, "Price": curr_price, "Signal": "CE (Upside)", "Color": "#198754"}) # Green
+            elif cross_dn_pe:
+                results.append({"Index": name, "Price": curr_price, "Signal": "PE (Downside)", "Color": "#dc3545"}) # Red
+        except Exception:
+            continue
+
+    # ==============================================================================
+    # 4. BUILD CUSTOM HTML OUTPUT TABLE (For Red PE Formatting)
+    # ==============================================================================
+    if not results:
+        return f"<div style='padding: 20px; background-color: #f8f9fa; border-radius: 10px; border: 1px solid #ddd;'><h3>No Data</h3><p>No CE or PE crossovers found for <b>{target_date_str}</b>.</p></div>"
+
+    html = f"<div style='padding: 20px; background-color: #ffffff; border-radius: 10px; border: 1px solid #ddd;'>"
+    html += f"<h3 style='margin-bottom: 15px; color: #333;'>📊 Crossover Results for {target_date_str}</h3>"
+    html += "<table style='width:100%; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 16px;'>"
+    html += "<tr style='background-color: #f1f3f5; text-align: left; border-bottom: 2px solid #ced4da;'>"
+    html += "<th style='padding: 12px; color: #495057;'>Index Name</th>"
+    html += "<th style='padding: 12px; color: #495057;'>Live/Close Price</th>"
+    html += "<th style='padding: 12px; color: #495057;'>Crossover Signal</th>"
+    html += "</tr>"
+
+    for row in results:
+        color = row["Color"]
+        html += "<tr style='border-bottom: 1px solid #e9ecef;'>"
+        html += f"<td style='padding: 12px; font-weight: bold; color: #343a40;'>{row['Index']}</td>"
+        html += f"<td style='padding: 12px; color: #495057;'>₹ {row['Price']:,.2f}</td>"
+        # Color coding applied directly to the CE/PE text block
+        html += f"<td style='padding: 12px;'><span style='color: white; background-color: {color}; padding: 6px 12px; border-radius: 5px; font-weight: bold;'>{row['Signal']}</span></td>"
+        html += "</tr>"
+        
+    html += "</table></div>"
+    
+    return html
+
+# ==============================================================================
+# 5. GRADIO WEB INTERFACE
+# ==============================================================================
+with gr.Blocks(theme=gr.themes.Base()) as app:
+    gr.Markdown("# ⚡ CE/PE Index Crossover Scanner")
+    gr.Markdown("Tracks **NIFTY 50, SENSEX, BANKNIFTY**, and **NIFTY MIDCAP** for **Daily HMA 9 / HMA 99** crossovers using `OHLC/4`.")
+    
+    with gr.Row():
+        date_input = gr.Textbox(
+            label="Target Date (DD-MM-YYYY)", 
+            placeholder="Leave blank to scan the Current Live Market...", 
+            scale=3
+        )
+        run_button = gr.Button("🔍 Run Screener", variant="primary", scale=1)
+        
+    # The output will be rendered as clean, colored HTML
+    output_display = gr.HTML(label="Results")
+
+    run_button.click(
+        fn=process_screener,
+        inputs=date_input,
+        outputs=output_display
+    )
+
+if __name__ == "__main__":
+    # Fetch Render's dynamic environment port or default to 7860
+    port = int(os.environ.get("PORT", 7860))
+    # server_name="0.0.0.0" is strictly required by Render to broadcast the website publicly
+    app.launch(server_name="0.0.0.0", server_port=port)
